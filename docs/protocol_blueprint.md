@@ -1,323 +1,70 @@
-#Rock-Paper-Scissors Duel Protocol Blueprint
+# Rock-Paper-Scissors Duel Protocol
 
-**Course:** CS 457 - Computer Networks and the Internet
-**Student:** Joanna Welch
-**Game:** Rock-Paper-Scissors Duel
 **Sprint:** Sprint 1 - Application Protocol Design
 
----
-## 2. Application-Layer Messaging Protocol Blueprint (Sprint 1 Deliverable)
+## Transport and framing
 
-### 2.1 Message Transport & Serialization Format
-- **Transport Protocol:** TCP
-- **Serialization Format:** JSON 
-- **Framing Mechanism:** Newline-delimited (`\n`) JSON payloads 
+The server and clients use TCP and UTF-8 JSON. Each message is one JSON
+object terminated by `\n`. TCP reads may contain partial or multiple
+messages, so each connection buffers data until complete frames arrive.
 
-Rock-Paper-Scissor Duel uses newline-delimited JSON. Each application-layer message is serialized as one compact JSON object, encoded as UTF-8, and terminated with a newline charachter `\n`. The newline char is not part of the object itself but added after the JSON object when sent over the socket. 
+Every implementation message uses this envelope:
 
-### 2.2 Message Schema Definitions
-
-#### Message Types:
-1. `CONNECT` 
-**Direction:** (Client -> Server)
-**Purpose:** Request to join the game room.
-**Schema:** 
 ```json
 {
-    "msg_type": "CONNECT",
-    "player_alias":  "Alice",
-    "timestamp": 1727000000
-}
-```
-2. `LOBBY_WAIT` 
-**Direction:** (Server -> Client)
-**Purpose:**2. Server tells the first connected client that it is waiting for a second player to join the game.  
-**Schema:**
-```json 
-{
-  "msg_type": "LOBBY_WAIT",
-  "sender": "SERVER",
-  "payload": {
-    "assigned_player_id": "Player_1",
-    "message": "Waiting for Player_2 to connect."
-  },
-  "timestamp": 1727000001
+  "msg_type": "CONNECT",
+  "player_id": null,
+  "payload": {"name": "Alice"},
+  "timestamp": 1727000000
 }
 ```
 
-3. `GAME_START` : 
-**Direction:** (Server -> Clients)
-**Purpose:** Both players are notified that the game has started and player roles are confirmed. 
-**Schema For Player_1:** 
-```json
-{
-  "msg_type": "GAME_START",
-  "sender": "SERVER",
-  "payload": {
-    "round": 1,
-    "players": {
-      "Player_1": "Alice",
-      "Player_2": "Bob"
-    },
-    "your_player_id": "Player_1",
-    "score": {
-      "Player_1": 0,
-      "Player_2": 0
-    },
-    "message": "Game started. You are Player_1. Submit ROCK, PAPER, or SCISSORS."
-  },
-  "timestamp": 1727000002
-}
-```
-**Schema For Player_2:** 
-```json
-{
-  "msg_type": "GAME_START",
-  "sender": "SERVER",
-  "payload": {
-    "round": 1,
-    "players": {
-      "Player_1": "Alice",
-      "Player_2": "Bob"
-    },
-    "your_player_id": "Player_2",
-    "score": {
-      "Player_1": 0,
-      "Player_2": 0
-    },
-    "message": "Game started. You are Player_2. Submit ROCK, PAPER, or SCISSORS."
-  },
-  "timestamp": 1727000002
-}
-```
+`player_id` is a server-assigned integer (1 or 2) included in outbound
+messages. The client identifies a returning player by the exact trimmed
+name sent in `CONNECT` (case-sensitive, limited to 24 characters). Empty
+names use the server's `Player N` fallback. No token, account, or
+authentication field is used. A name reserved by a disconnected player
+may reclaim the same seat only during its 60-second reconnect window.
 
-4. `MOVE` 
-The server accepts a MOVE only if the move is ROCK, PAPER, or SCISSORS, the round number matches the current round, and the player has not already moved this round. Otherwise, the server sends ERROR.
+## Message types
 
-**Direction:** (Client -> Server)
-**Purpose:** Player submits one move for current round (Rock, Paper, or Scissor)
-**Schema:** 
-```json
-{
-  "msg_type": "MOVE",
-  "player_id": "Player_1",
-  "payload": {
-    "round": 1,
-    "move": "ROCK"
-  },
-  "timestamp": 1727000005
-}
-```
-5. `MOVE_ACK`
-**Direction:** (Server -> Client)
-**Purpose:** Server confirms that player's move was received and that they are waiting for the other player to submit. 
-**Schema:** 
-```json
-{
-  "msg_type": "MOVE_ACK",
-  "sender": "SERVER",
-  "payload": {
-    "round": 1,
-    "message": "Move received. Waiting for opponent."
-  },
-  "timestamp": 1727000006
-}
-```
-6. `STATE_UPDATE` 
-The server sends STATE_UPDATE after both valid moves have been received and the round has been evaluated.
+| Type | Direction | Payload and behavior |
+|---|---|---|
+| `CONNECT` | Client to server | `{"name": "Alice"}`. A new name joins an available seat; a reserved name resumes its seat. |
+| `LOBBY_WAIT` | Server to client | `{"message": "..."}` while waiting for the other player. |
+| `GAME_START` | Server to both clients | `message`, `round`, and `scores` initialize a match. |
+| `MOVE` | Client to server | `{"move": "rock", "round": 1}`. Only one valid move per player per round is accepted. |
+| `MOVE_ACK` | Server to client | Acknowledges an accepted move; does not reveal it to the opponent. |
+| `STATE_UPDATE` | Server to client(s) | Lobby/turn notifications and reconnect snapshots. A restored snapshot includes `player_id`, `round`, `scores`, `can_move`, `has_submitted_move`, and `restored: true`. It never includes an opponent's pending move. |
+| `ROUND_RESULT` | Server to both clients | Completed `round`, both `moves`, `winner_id`, `message`, and updated `scores`. Moves are revealed only after both submissions. |
+| `GAME_OVER` | Server to client(s) | `message`, `winner_id`, and `scores` for a normal win, explicit quit/forfeit, or expired reconnect window. |
+| `ERROR` | Server to client | `{"message": "..."}` for invalid or out-of-state requests, duplicate names, or unavailable seats. |
+| `DISCONNECT` | Client to server | Sent by the typed `quit` command. It remains an explicit forfeit during an active match. |
 
-**Direction:** (Server -> Clients)
-**Purpose:** Server broadcasts the round results and updated score after both moves are recieved.
-**Schema for win:** 
-```json
-{
-  "msg_type": "STATE_UPDATE",
-  "sender": "SERVER",
-  "payload": {
-    "round": 1,
-    "moves": {
-      "Player_1": "ROCK",
-      "Player_2": "SCISSORS"
-    },
-    "round_winner": "Player_1",
-    "score": {
-      "Player_1": 1,
-      "Player_2": 0
-    },
-    "next_round": 2,
-    "message": "Player_1 wins the round."
-  },
-  "timestamp": 1727000008
-}
-```
-**Schema for draw:** 
-```json
-{
-  "msg_type": "STATE_UPDATE",
-  "sender": "SERVER",
-  "payload": {
-    "round": 1,
-    "moves": {
-      "Player_1": "ROCK",
-      "Player_2": "ROCK"
-    },
-    "round_winner": "DRAW",
-    "score": {
-      "Player_1": 0,
-      "Player_2": 0
-    },
-    "next_round": 2,
-    "message": "Round tied. No points awarded."
-  },
-  "timestamp": 1727000008
-}
-```
+The top-level `player_id` is authoritative only in server-to-client
+messages; the server associates inbound moves with the accepted socket.
+The client sends its current ID when known, but reconnect identity is the
+name in `CONNECT`.
 
-7. `GAME_OVER` 
- The server sends GAME_OVER when a player reaches three round wins or when a player disconnects and forfeits.
- 
-**Direction:** (Server -> Clients)
-**Purpose:** Server announces final match results
-**Schema (standard win):** 
-```json
-{
-  "msg_type": "GAME_OVER",
-  "sender": "SERVER",
-  "payload": {
-    "winner": "Player_1",
-    "reason": "Player_1 reached 3 round wins.",
-    "final_score": {
-      "Player_1": 3,
-      "Player_2": 1
-    }
-  },
-  "timestamp": 1727000020
-}
-```
-**Schema (forfeit):** 
-```json
-{
-  "msg_type": "GAME_OVER",
-  "sender": "SERVER",
-  "payload": {
-    "winner": "Player_2",
-    "reason": "Player_1 quit. Player_2 wins by forfeit.",
-    "final_score": {
-      "Player_1": 1,
-      "Player_2": 2
-    }
-  },
-  "timestamp": 1727000020
-}
-```
-8. `ERROR` : Invalid move or malformed packet error.
-**Direction:** (Server -> Client)
-**Purpose:** Server rejcets and invalid, malformed, duplicate, or out of state message. 
-**Schema:** 
-```json
-{
-  "msg_type": "ERROR",
-  "sender": "SERVER",
-  "payload": {
-    "error_code": "INVALID_MOVE",
-    "message": "Move must be ROCK, PAPER, or SCISSORS."
-  },
-  "timestamp": 1727000009
-}
-```
-9. `DISCONNECT` 
-**Direction:** (Client -> Server)
-**Purpose:** Client exits the game before completion. 
-**Schema:** 
-```json
-{
-  "msg_type": "DISCONNECT",
-  "player_id": "Player_1",
-  "payload": {
-    "reason": "Player quit."
-  },
-  "timestamp": 1727000010
-}
-```
----
-## Socket Lifecycle and Connection Error Handling
+## Disconnect and reconnect
 
-### Connection Establishment
+An EOF, reset, socket read/write failure, malformed JSON frame (including
+a JSON value that is not an object), or client Ctrl+C closes the transport
+temporarily. The server keeps the player's
+seat, score, current round, and any accepted move in memory, then starts a
+60-second grace period and notifies the connected opponent with
+`STATE_UPDATE`. The reserved name and seat cannot be claimed by another
+client.
 
-The server creates a TCP listening socket, binds to `0.0.0.0` on
-the configured port, and listens for incoming connections.
+Reconnect by sending `CONNECT` with the same name within 60 seconds. The
+server returns a safe `STATE_UPDATE` snapshot: it reports whether this
+player has already submitted a move but never reveals the opponent's
+pending move. The opponent may submit while the player is away; accepted
+moves and completed rounds remain authoritative server state.
 
-The listening socket and accepted client sockets use nonblocking
-mode and are registered with the selector. Each client connection
-has its own incoming buffer and outgoing queue.
-
-After connecting, a client sends `CONNECT`. The server validates
-the message before assigning a player ID and adding the player
-to the lobby.
-
-### Receiving Data and Detecting EOF
-
-When a client socket is readable, the server calls `recv()`.
-
-- **Nonempty bytes:** Append the bytes to the connection's incoming
-  buffer and process complete newline-delimited JSON messages.
-- **Zero bytes (`b""`):** The peer has closed its sending side of
-  the TCP connection. This is EOF, not an empty application
-  message. The game server treats it as a disconnect.
-- **`BlockingIOError`:** No data is currently available. Keep the
-  connection registered and return to the event loop.
-
-An incomplete JSON message remaining in the buffer when EOF
-occurs is discarded. It cannot be processed as a valid move.
-
-### Socket Exception Handling
-
-The server handles socket exceptions for each connection so one
-client's failure does not crash the server.
-
-| Exception | Server Response |
-|---|---|
-| `ConnectionResetError` | Treat the client as disconnected because the connection was reset. |
-| `BrokenPipeError` | Treat the client as disconnected because a send failed on an unusable connection. |
-| `BlockingIOError` | Preserve buffered data and retry when the selector reports readiness. |
-| Other connection-related `OSError` exceptions | Record the error and close the affected connection. |
-
-`BlockingIOError` is an expected condition for nonblocking
-sockets and does not indicate a disconnect.
-
-A successful send may transmit only part of a message. Unsent
-bytes remain in the outgoing queue until a later write event.
-
-A silent network outage may not immediately produce EOF or an
-exception. It is handled once detected by TCP or an explicitly
-configured connection timeout policy.
-
-### Effect on Game State
-
-All disconnect paths use the same game-state handling:
-
-- **Before match initialization:** Remove the departing player
-  and free the lobby slot. No forfeit is recorded.
-- **During an active match:** Record a forfeit, declare the
-  opponent the winner, and queue `GAME_OVER` for any reachable
-  client.
-- **After the match ends:** Clean up the connection without
-  changing the recorded winner or scores.
-
-A disconnect detected through EOF or a socket exception does
-not require a `DISCONNECT` message.
-
-A connection already handled as disconnected cannot trigger a
-second forfeit.
-
-### Connection Teardown
-
-The server unregisters the disconnected socket from the selector,
-closes it, and removes its connection record and buffers.
-
-For a reachable client receiving final messages, the server allows
-a bounded time for queued output to drain before closing the
-socket. Delivery to a disconnected client cannot be guaranteed.
-
-The listening socket remains available while the server is
-running and is closed during server shutdown.
+If the grace period expires during a match, the remaining player wins by
+forfeit and receives `GAME_OVER` when connected. In a lobby, the expired
+seat is released. If both players are disconnected, the game is retained
+until both reconnect windows expire. A server restart loses all game
+state. An explicit `DISCONNECT`/typed `quit` is still an immediate
+forfeit, not a reconnect request.

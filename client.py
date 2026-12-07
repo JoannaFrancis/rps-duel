@@ -109,9 +109,14 @@ class RpsClient:
                     },
                 )
 
-        except (EOFError, KeyboardInterrupt):
-            print("\nLeaving game.")
-            self.send_message("DISCONNECT")
+        except KeyboardInterrupt:
+            print(
+                "\nConnection interrupted without forfeiting. "
+                "Reconnect with the same name within 60 seconds."
+            )
+
+        except EOFError:
+            print("\nInput closed without forfeiting.")
 
         finally:
             self.stop.set()
@@ -240,6 +245,16 @@ class RpsClient:
 
         elif msg_type == "STATE_UPDATE":
             print(f"\n{payload.get('message', '')}")
+            if payload.get("restored"):
+                print(
+                    f"Player ID: {self.player_id}; "
+                    f"round: {self.round_number}."
+                )
+                self.print_scores(payload.get("scores", {}))
+                if payload.get("has_submitted_move"):
+                    print("Your move for this round is already recorded.")
+                elif payload.get("can_move"):
+                    print("You may submit a move for this round.")
 
         elif msg_type == "MOVE_ACK":
             print(f"\n{payload.get('message', 'Move received.')}")

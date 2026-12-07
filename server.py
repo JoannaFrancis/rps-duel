@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 MIN_PORT = 1024
 MAX_PORT = 65535
 WINNING_SCORE = 3
+RECONNECT_GRACE_SECONDS = 60
 VALID_MOVES = {"rock", "paper", "scissors"}
 BEATS = {
     "rock": "scissors",
@@ -51,6 +52,9 @@ class Client:
     write_buffer: bytearray = field(default_factory=bytearray)
     player_id: int = None
     name: str = ""
+    connection_state: str = "CONNECTED"
+    reconnect_deadline: float = None
+    close_after_write: bool = False
 
 
 # The server is authoritative for all round and score state.
@@ -66,6 +70,7 @@ class RpsServer:
         self.moves = {}
         self.scores = {1: 0, 2: 0}
         self.match_finished = False
+        self.match_result = None
 
     def run(self):
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -95,6 +100,8 @@ class RpsServer:
                     else:
                         self.service_client(key.data, mask)
 
+                self.expire_disconnected_players()
+
         except KeyboardInterrupt:
             print("\nServer stopped.")
 
@@ -104,20 +111,6 @@ class RpsServer:
     def accept_client(self):
         client_sock, address = self.listener.accept()
         client_sock.setblocking(False)
-
-        if len(self.clients) >= 2 or self.match_finished:
-            try:
-                client_sock.sendall(
-                    make_message(
-                        "ERROR",
-                        {"message": "This two-player game is full."},
-                    )
-                )
-            except OSError:
-                pass
-
-            client_sock.close()
-            return
 
         client = Client(client_sock, address)
         self.clients[client_sock] = client
@@ -143,13 +136,23 @@ class RpsServer:
     def read_client(self, client):
         try:
             chunk = client.sock.recv(4096)
+        except BlockingIOError:
+            return
         except (ConnectionResetError, OSError) as error:
-            self.remove_client(client, f"Read error: {error}")
+            self.remove_client(
+                client,
+                f"Read error: {error}",
+                temporary=True,
+            )
             return
 
         # An empty recv means the client closed its TCP connection.
         if not chunk:
-            self.remove_client(client, "Client disconnected")
+            self.remove_client(
+                client,
+                "Client disconnected",
+                temporary=True,
+            )
             return
 
         # TCP is a byte stream, so buffer chunks until a full JSON frame arrives.
@@ -170,29 +173,44 @@ class RpsServer:
             try:
                 message = json.loads(raw_message.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
-                self.send_error(
+                self.remove_client(
                     client,
-                    "Messages must contain valid UTF-8 JSON.",
+                    "Malformed or incomplete JSON message",
+                    temporary=True,
                 )
-                continue
+                return
 
             if not isinstance(message, dict):
-                self.send_error(client, "Message must be a JSON object.")
-                continue
+                self.remove_client(
+                    client,
+                    "Malformed JSON message",
+                    temporary=True,
+                )
+                return
 
+            self.expire_disconnected_players()
             self.handle_message(client, message)
 
-            if client.sock not in self.clients:
+            if client.sock not in self.clients or client.close_after_write:
                 return
 
     def write_client(self, client):
         try:
             sent = client.sock.send(client.write_buffer)
+        except BlockingIOError:
+            return
         except (BrokenPipeError, ConnectionResetError, OSError) as error:
-            self.remove_client(client, f"Write error: {error}")
+            self.remove_client(
+                client,
+                f"Write error: {error}",
+                temporary=True,
+            )
             return
 
         del client.write_buffer[:sent]
+        if not client.write_buffer and client.close_after_write:
+            self.remove_client(client, "Rejected connection")
+            return
         self.update_selector_events(client)
 
     def handle_message(self, client, message):
@@ -226,12 +244,91 @@ class RpsServer:
             self.send_error(client, "Player name must be text.")
             return
 
-        client.player_id = len(self.players) + 1
-        client.name = name.strip()[:24]
+        name = name.strip()[:24]
+        if not name:
+            existing_names = {player.name for player in self.players}
+            fallback_number = 1
+            name = f"Player {fallback_number}"
+            while name in existing_names:
+                fallback_number += 1
+                name = f"Player {fallback_number}"
 
-        if not client.name:
-            client.name = f"Player {client.player_id}"
+        self.expire_disconnected_players()
 
+        existing = next(
+            (player for player in self.players if player.name == name),
+            None,
+        )
+
+        if existing is not None:
+            if (
+                existing.connection_state != "TEMPORARILY_DISCONNECTED"
+                or existing.reconnect_deadline is None
+                or time.monotonic() >= existing.reconnect_deadline
+            ):
+                self.reject_client(
+                    client,
+                    "That player name is already in use.",
+                )
+                return
+
+            existing_index = self.players.index(existing)
+            client.player_id = existing.player_id
+            client.name = existing.name
+            client.connection_state = "CONNECTED"
+            self.players[existing_index] = client
+
+            self.send_state_snapshot(client)
+            for opponent in self.players:
+                if opponent is not client:
+                    self.queue_message(
+                        opponent,
+                        "STATE_UPDATE",
+                        {
+                            "message": f"{client.name} reconnected.",
+                            "round": self.round_number,
+                            "scores": self.score_summary(),
+                        },
+                    )
+
+            if self.match_finished and self.match_result is not None:
+                self.queue_message(
+                    client,
+                    "GAME_OVER",
+                    {
+                        **self.match_result,
+                        "scores": self.score_summary(),
+                    },
+                )
+            elif self.state == "LOBBY_WAIT":
+                self.queue_message(
+                    client,
+                    "LOBBY_WAIT",
+                    {"message": "Waiting for Player 2..."},
+                )
+            return
+
+        if self.match_finished or len(self.players) >= 2:
+            self.reject_client(client, "This two-player game is full.")
+            return
+
+        if any(
+            player.connection_state == "TEMPORARILY_DISCONNECTED"
+            for player in self.players
+        ):
+            self.reject_client(
+                client,
+                "A disconnected player's seat is reserved.",
+            )
+            return
+
+        occupied_ids = {player.player_id for player in self.players}
+        client.player_id = next(
+            player_id
+            for player_id in (1, 2)
+            if player_id not in occupied_ids
+        )
+        client.name = name or f"Player {client.player_id}"
         self.players.append(client)
 
         self.queue_message(
@@ -245,7 +342,10 @@ class RpsServer:
             },
         )
 
-        if len(self.players) == 1:
+        if (
+            len(self.players) < 2
+            or any(player.sock is None for player in self.players)
+        ):
             self.state = "LOBBY_WAIT"
 
             self.queue_message(
@@ -257,11 +357,37 @@ class RpsServer:
 
         self.start_game()
 
+    def reject_client(self, client, message):
+        client.close_after_write = True
+        self.send_error(client, message)
+
+    def send_state_snapshot(self, client):
+        has_submitted_move = client.player_id in self.moves
+        can_move = (
+            self.state == "WAITING_FOR_MOVES"
+            and not self.match_finished
+            and not has_submitted_move
+        )
+        self.queue_message(
+            client,
+            "STATE_UPDATE",
+            {
+                "message": f"Reconnected as {client.name}; game state restored.",
+                "player_id": client.player_id,
+                "round": self.round_number,
+                "scores": self.score_summary(),
+                "can_move": can_move,
+                "has_submitted_move": has_submitted_move,
+                "restored": True,
+            },
+        )
+
     def start_game(self):
         self.state = "WAITING_FOR_MOVES"
         self.round_number = 1
         self.moves.clear()
         self.scores = {1: 0, 2: 0}
+        self.match_result = None
 
         self.broadcast(
             "GAME_START",
@@ -379,12 +505,15 @@ class RpsServer:
 
             self.match_finished = True
             self.state = "CLEANUP"
+            self.match_result = {
+                "message": f"{winner.name} wins the match!",
+                "winner_id": winner_id,
+            }
 
             self.broadcast(
                 "GAME_OVER",
                 {
-                    "message": f"{winner.name} wins the match!",
-                    "winner_id": winner_id,
+                    **self.match_result,
                     "scores": self.score_summary(),
                 },
             )
@@ -406,7 +535,7 @@ class RpsServer:
             },
         )
 
-    def remove_client(self, client, reason):
+    def remove_client(self, client, reason, temporary=False):
         if client.sock not in self.clients:
             return
 
@@ -420,22 +549,26 @@ class RpsServer:
             and not self.match_finished
         )
 
-        # A disconnect during an active game counts as a forfeit.
-        if client.player_id is not None and opponents and game_active:
+        if (
+            not temporary
+            and client.player_id is not None
+            and opponents
+            and game_active
+        ):
             winner = opponents[0]
 
             self.match_finished = True
             self.state = "CLEANUP"
+            self.match_result = {
+                "message": f"{client.name} quit. You win by forfeit.",
+                "winner_id": winner.player_id,
+            }
 
             self.queue_message(
                 winner,
                 "GAME_OVER",
                 {
-                    "message": (
-                        f"{client.name} disconnected. "
-                        "You win by forfeit."
-                    ),
-                    "winner_id": winner.player_id,
+                    **self.match_result,
                     "scores": self.score_summary(),
                 },
             )
@@ -447,17 +580,103 @@ class RpsServer:
 
         self.clients.pop(client.sock, None)
 
-        if client in self.players:
-            self.players.remove(client)
-
         try:
             client.sock.close()
         except OSError:
             pass
 
+        if temporary and client.player_id is not None:
+            client.sock = None
+            client.read_buffer.clear()
+            client.write_buffer.clear()
+            client.reconnect_deadline = (
+                time.monotonic() + RECONNECT_GRACE_SECONDS
+            )
+            client.connection_state = "TEMPORARILY_DISCONNECTED"
+            for opponent in opponents:
+                self.queue_message(
+                    opponent,
+                    "STATE_UPDATE",
+                    {
+                        "message": (
+                            f"{client.name} disconnected unexpectedly. "
+                            "Reconnect within 60 seconds to resume."
+                        ),
+                        "round": self.round_number,
+                        "scores": self.score_summary(),
+                    },
+                )
+        elif client in self.players:
+            client.connection_state = "DISCONNECTED"
+            self.players.remove(client)
+            client.sock = None
+
         print(f"Client {client.address} disconnected: {reason}")
 
-        if not self.clients:
+        self.reset_if_all_reservations_expired()
+
+    def expire_disconnected_players(self):
+        now = time.monotonic()
+        for player in list(self.players):
+            if (
+                player.connection_state != "TEMPORARILY_DISCONNECTED"
+                or player.reconnect_deadline is None
+                or now < player.reconnect_deadline
+            ):
+                continue
+
+            player.reconnect_deadline = None
+            player.connection_state = "EXPIRED"
+            print(f"Reconnect window expired for {player.name}.")
+
+            if self.state == "LOBBY_WAIT":
+                self.players.remove(player)
+                if not self.players:
+                    self.reset_game()
+                continue
+
+            if self.state == "WAITING_FOR_MOVES" and not self.match_finished:
+                winner = next(
+                    (other for other in self.players if other is not player),
+                    None,
+                )
+                self.match_finished = True
+                self.state = "CLEANUP"
+                if winner is not None:
+                    self.match_result = {
+                        "message": (
+                            f"{player.name} did not reconnect in time. "
+                            f"{winner.name} wins by forfeit."
+                        ),
+                        "winner_id": winner.player_id,
+                    }
+                    self.queue_message(
+                        winner,
+                        "GAME_OVER",
+                        {
+                            **self.match_result,
+                            "scores": self.score_summary(),
+                        },
+                    )
+                else:
+                    self.match_result = {
+                        "message": (
+                            f"{player.name} did not reconnect in time. "
+                            "The match is over."
+                        ),
+                        "winner_id": None,
+                    }
+
+        self.reset_if_all_reservations_expired()
+
+    def reset_if_all_reservations_expired(self):
+        if (
+            not self.clients
+            and all(
+                player.connection_state == "EXPIRED"
+                for player in self.players
+            )
+        ):
             self.reset_game()
 
     def reset_game(self):
@@ -466,12 +685,13 @@ class RpsServer:
         self.scores = {1: 0, 2: 0}
         self.round_number = 1
         self.match_finished = False
+        self.match_result = None
         self.state = "WAITING_FOR_PLAYERS"
 
         print("Ready for two new players.")
 
     def queue_message(self, client, msg_type, payload=None):
-        if client.sock not in self.clients:
+        if client.sock is None or client.sock not in self.clients:
             return
 
         client.write_buffer.extend(
@@ -492,7 +712,7 @@ class RpsServer:
         )
 
     def update_selector_events(self, client):
-        if client.sock not in self.clients:
+        if client.sock is None or client.sock not in self.clients:
             return
 
         events = selectors.EVENT_READ
@@ -524,7 +744,11 @@ class RpsServer:
 
     def close(self):
         for client in list(self.clients.values()):
-            self.remove_client(client, "Server shutdown")
+            self.remove_client(
+                client,
+                "Server shutdown",
+                temporary=True,
+            )
 
         if self.listener is not None:
             try:
