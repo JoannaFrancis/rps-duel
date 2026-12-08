@@ -60,3 +60,8 @@ expire. State is in memory only and does not survive a server restart.
    Carol's `CONNECT`; Alice can still reclaim her seat within the window.
 7. In a fresh active match, type `quit` in one player's terminal. The
    other player should receive `GAME_OVER` with a forfeit result.
+   
+## Final Project Video Walkthrough
+
+[Watch the RPS Duel Final Project Video Walkthrough](https://youtu.be/icba1bH4CnQ)
+   
