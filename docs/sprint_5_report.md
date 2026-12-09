@@ -6,7 +6,7 @@
 **Repository:** [RPS Duel](https://github.com/JoannaFrancis/rps-duel)
 ## Final Project Video Walkthrough
 
-[Watch the RPS Duel Final Project Video Walkthrough]([https://youtu.be/gAH0zE1n4Js?si=1ljx2TT27LDz6pHz])
+[Watch the RPS Duel Final Project Video Walkthrough](https://youtu.be/gAH0zE1n4Js?si=1ljx2TT27LDz6pHz)
 
 ## Part A: Impairment & Stateful Reconnection Testing
 
